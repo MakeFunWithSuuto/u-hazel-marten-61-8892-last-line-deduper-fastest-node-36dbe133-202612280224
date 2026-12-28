@@ -1,309 +1,165 @@
 'use strict';
+// Keeps the last copy of every line. The text is walked from its end, so the first copy met is the
+// one to keep. main.ts only loads this file: Node.js parses main.ts for types on every start, and a
+// .cjs file is spared that.
+const fs = require('node:fs');
 
-const { readdirSync, readFileSync, writeFileSync } = require('node:fs');
+const LF = 10;
+const inDir = process.env.MAKEFUN_INPUT_DIR || '/input', outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+const name = fs.readdirSync(inDir).find((x) => x.endsWith('.in'));
+const outPath = outDir + '/' + name.slice(0, -3) + '.out';
+const fd = fs.openSync(inDir + '/' + name, 'r');
+const size = fs.fstatSync(fd).size;
 
-function nextPow2(n) {
-  let p = 64;
-  while (p < n) p <<= 1;
-  return p;
+// One heap holds everything: 2 ** 20 slots from 0 on, a batch of line ends, the new lines of the
+// batch, the text, the output. Pages nothing writes to cost nothing.
+const ENDS = 1 << 22, NEWS = ENDS + (1 << 16), TEXT = NEWS + (1 << 16) + 64;
+const OUT = (TEXT + size + 64 + 7) & ~7, OUT_END = OUT + size + 64;
+let heapSize = 1 << 24;
+while (heapSize < OUT_END + 64) heapSize += 1 << 24;
+const heap = new ArrayBuffer(heapSize);
+const T = Buffer.from(heap);
+for (let at = 0; at < size;) at += fs.readSync(fd, T, TEXT + at, size - at, null);
+
+if (T.indexOf(LF, TEXT) === TEXT + size - 1) { // one line is its own answer
+  fs.writeFileSync(outPath, T.subarray(TEXT, TEXT + size));
+  return;
 }
 
-function grow34(old) {
-  const newCap = old.length << 1;
-  const nt = new Int32Array(newCap);
-  const nMask = newCap - 1;
-  const rShift = Math.clz32(nMask);
-  for (let i = 0; i < old.length; i++) {
-    const v = old[i];
-    if (v !== 0) {
-      let ns = (Math.imul(v, 0x9e3779b1) >>> rShift) & nMask;
-      while (nt[ns] !== 0) ns = (ns + 1) & nMask;
-      nt[ns] = v;
+// Any input, slowly: for files too small to pay for a compile, or with more lines than the slots take.
+function plain() {
+  const lines = T.latin1Slice(TEXT, TEXT + size - 1).split('\n');
+  const seen = new Set();
+  const out = [];
+  for (let i = lines.length - 1; i >= 0; i--) if (!seen.has(lines[i])) { seen.add(lines[i]); out.push(lines[i]); }
+  fs.writeFileSync(outPath, out.reverse().join('\n') + '\n', 'latin1');
+}
+if (size < 20000 || size > 8380000) return plain();
+
+// The loops are asm.js, the typed subset of JavaScript: the engine compiles it once, from the
+// source below, to integer code, with no warm-up runs and nothing to deoptimize.
+const loops = (function (stdlib, foreign, heap) {
+  'use asm';
+  var H = new stdlib.Int32Array(heap);
+  var B = new stdlib.Uint8Array(heap);
+  var imul = stdlib.Math.imul;
+  var clz32 = stdlib.Math.clz32;
+
+  // Appends the places of the LFs in the words from hi down to lo to the list at p, last first.
+  // No line is empty, so a word holds two at most.
+  function scan(hi, lo, p) {
+    hi = hi | 0; lo = lo | 0; p = p | 0;
+    var x = 0, t = 0;
+    for (; (hi | 0) >= (lo | 0); hi = (hi - 4) | 0) {
+      x = H[hi >> 2] ^ 0x0a0a0a0a;
+      t = ~(((x & 0x7f7f7f7f) + 0x7f7f7f7f) | x | 0x7f7f7f7f); // the top bit of every byte that is an LF
+      H[p >> 2] = hi + 3 - (clz32(t) >>> 3);
+      H[(p + 4) >> 2] = hi + 3 - (clz32(t & (0 - t)) >>> 3);
+      p = (p + ((imul(t >>> 7, 0x01010101) >>> 24) << 2)) | 0;
     }
+    return p | 0;
   }
-  return nt;
-}
 
-function growGen(old) {
-  const newCap = old.length; // old.length is oldCap * 2, so newCap = oldCap * 2
-  const nt = new Int32Array(newCap << 1);
-  const nMask = newCap - 1;
-  for (let i = 0; i < old.length; i += 2) {
-    const op1 = old[i];
-    if (op1 !== 0) {
-      const hh = old[i + 1];
-      let ns = hh & nMask;
-      while (nt[ns << 1] !== 0) ns = (ns + 1) & nMask;
-      const n2 = ns << 1;
-      nt[n2] = op1;
-      nt[n2 + 1] = hh;
-    }
-  }
-  return nt;
-}
-
-function hashLongTail(buf, start, scanLim, h) {
-  let k = start;
-  const lim4 = scanLim - 3;
-  while (k < lim4) {
-    const w = buf[k] | (buf[k + 1] << 8) | (buf[k + 2] << 16) | (buf[k + 3] << 24);
-    h = Math.imul(h ^ w, 0x85ebca6b);
-    h = (h << 13) | (h >>> 19);
-    k += 4;
-  }
-  while (k < scanLim) {
-    h = Math.imul(h ^ buf[k++], 0x9e3779b1);
-  }
-  return h;
-}
-
-function eqBytes(buf, a, b, len) {
-  if (len > 48) {
-    return buf.compare(buf, a, a + len, b, b + len) === 0;
-  }
-  for (let k = 0; k < len; k++) {
-    if (buf[a + k] !== buf[b + k]) return false;
-  }
-  return true;
-}
-
-function copyRange(buf, dst, src, fullLen) {
-  if (fullLen <= 32) {
-    for (let k = fullLen - 1; k >= 0; k--) {
-      buf[dst + k] = buf[src + k];
-    }
-  } else {
-    buf.copyWithin(dst, src, src + fullLen);
-  }
-}
-
-function dedupBuffer(buf, initCap34, initGCap) {
-  const totalLen = buf.length;
-  if (totalLen <= 2) return buf;
-  if (buf.lastIndexOf(10, totalLen - 2) === -1) return buf;
-
-  const seen1 = new Uint8Array(256);
-  const seen2 = new Uint32Array(2048);
-
-  let cap34 = initCap34;
-  let t34 = new Int32Array(cap34);
-  let mask34 = cap34 - 1;
-  let rShift34 = Math.clz32(mask34);
-  let count34 = 0;
-  let limit34 = cap34 >>> 1;
-
-  let gCap = initGCap;
-  let gTab = new Int32Array(gCap << 1);
-  let gMask = gCap - 1;
-  let gCount = 0;
-  let gLimit = gCap >>> 1;
-
-  let writePos = totalLen;
-  let end = totalLen - 1;
-
-  while (end >= 0) {
-    const p = end - 1;
-    const b0 = buf[p];
-
-    if (p === 0 || buf[p - 1] === 10) {
-      if (seen1[b0] === 0) {
-        seen1[b0] = 1;
-        writePos -= 2;
-        if (writePos !== p) {
-          buf[writePos] = b0;
-          buf[writePos + 1] = 10;
+  // Looks up the lines between the ends listed from p to last and lists the new ones from s on.
+  // A line is known by two hashes, h for the slot and g for what stands in it: 52 bits together.
+  function look(p, last, s) {
+    p = p | 0; last = last | 0; s = s | 0;
+    var e = 0, q = 0, n = 0, r = 0, a = 0, b = 0, c = 0, d = 0, z = 0, h = 0, g = 0, k = 0, i = 0;
+    e = H[p >> 2] | 0;
+    for (; (p | 0) < (last | 0); p = (p + 4) | 0) {
+      q = H[(p + 4) >> 2] | 0;
+      n = (e - q - 1) | 0;
+      // a: the four bytes before the LF, b: the four before those
+      r = (e & 3) << 3;
+      c = H[(e - 4) >> 2] | 0;
+      a = (c >>> r) | ((H[e >> 2] << 1) << (31 - r));
+      d = H[(e - 8) >> 2] | 0;
+      b = (d >>> r) | ((c << 1) << (31 - r));
+      if ((n | 0) < 8) { // what stands before the line goes, the LF there stays and marks the length
+        z = (3 - n) >> 31; // -1 from four bytes on
+        a = a >>> ((24 - (n << 3)) & ~z);
+        b = (b >>> (56 - (n << 3))) & z;
+      }
+      h = imul(a ^ imul(b, 0x2c1b3c6d), 0x9e3779b1);
+      g = imul(a ^ (a >>> 15), 0x85ebca6b) ^ imul(b ^ (b >>> 13), 0xc2b2ae35);
+      if ((n | 0) > 8) {
+        for (i = (e - 12) | 0; (i | 0) > (q | 0); i = (i - 4) | 0) {
+          c = H[i >> 2] | 0;
+          a = (c >>> r) | ((d << 1) << (31 - r));
+          d = c;
+          h = imul(h ^ (h >>> 15) ^ a, 0x9e3779b1);
+          g = imul(g ^ (g >>> 13) ^ a, 0x85ebca6b);
         }
+        // the LF before the line and its first three bytes, some of them met already, so the length counts too
+        r = (q & 3) << 3;
+        a = (H[q >> 2] >>> r) ^ ((H[(q + 4) >> 2] << 1) << (31 - r)) ^ n;
+        h = imul(h ^ (h >>> 15) ^ a, 0x9e3779b1);
+        g = imul(g ^ (g >>> 13) ^ a, 0x85ebca6b);
       }
-      end = p - 1;
-      continue;
+      g = g | ((g | 0) == 0); // 0 is an empty slot
+      h = (h >>> 12) << 2;
+      k = H[h >> 2] | 0;
+      // the neighbour, when another line holds the first slot; chosen without a branch
+      z = ((k | 0) != (g | 0)) & ((k | 0) != 0);
+      c = H[(h ^ 4) >> 2] | 0;
+      k = k ^ ((k ^ c) & (0 - z));
+      h = h ^ (z << 2);
+      while (((k | 0) != (g | 0)) & ((k | 0) != 0)) {
+        h = ((h | 4) + 4) & 0x3fffff;
+        k = H[h >> 2] | 0;
+      }
+      H[h >> 2] = g;
+      H[s >> 2] = p;
+      s = (s + (((k | 0) == 0) << 2)) | 0;
+      e = q;
     }
-
-    const b1 = buf[p - 1];
-    if (p === 1 || buf[p - 2] === 10) {
-      const k2 = (b1 << 8) | b0;
-      const idx = k2 >>> 5;
-      const bit = 1 << (k2 & 31);
-      const w = seen2[idx];
-      if ((w & bit) === 0) {
-        seen2[idx] = w | bit;
-        writePos -= 3;
-        if (writePos !== p - 1) {
-          buf[writePos + 2] = 10;
-          buf[writePos + 1] = b0;
-          buf[writePos] = b1;
-        }
-      }
-      end = p - 2;
-      continue;
-    }
-
-    const b2 = buf[p - 2];
-    let k34 = 0;
-    let shortLen = 0;
-    if (p === 2 || buf[p - 3] === 10) {
-      k34 = (10 << 24) | (b2 << 16) | (b1 << 8) | b0;
-      shortLen = 3;
-    } else {
-      const b3Check = buf[p - 3];
-      if (p === 3 || buf[p - 4] === 10) {
-        k34 = (b3Check << 24) | (b2 << 16) | (b1 << 8) | b0;
-        if (k34 !== 0) shortLen = 4;
-      }
-    }
-
-    if (shortLen !== 0) {
-      let slot = (Math.imul(k34, 0x9e3779b1) >>> rShift34) & mask34;
-      let cur = t34[slot];
-      if (cur !== k34) {
-        if (cur !== 0) {
-          while (true) {
-            slot = (slot + 1) & mask34;
-            cur = t34[slot];
-            if (cur === 0 || cur === k34) break;
-          }
-        }
-        if (cur === 0) {
-          t34[slot] = k34;
-          count34++;
-          if (count34 > limit34) {
-            t34 = grow34(t34);
-            cap34 = t34.length;
-            mask34 = cap34 - 1;
-            rShift34 = Math.clz32(mask34);
-            limit34 = cap34 >>> 1;
-          }
-          const full = shortLen + 1;
-          writePos -= full;
-          const s = end - shortLen;
-          if (writePos !== s) {
-            if (shortLen === 3) {
-              buf[writePos + 3] = 10;
-              buf[writePos + 2] = b0;
-              buf[writePos + 1] = b1;
-              buf[writePos] = b2;
-            } else {
-              buf[writePos + 4] = 10;
-              buf[writePos + 3] = b0;
-              buf[writePos + 2] = b1;
-              buf[writePos + 1] = b2;
-              buf[writePos] = buf[s];
-            }
-          }
-        }
-      }
-      end -= shortLen + 1;
-      continue;
-    }
-
-    // General line (len >= 5)
-    const b3 = buf[p - 3];
-    const w0 = (b3 << 24) | (b2 << 16) | (b1 << 8) | b0;
-    let h = Math.imul(w0 ^ 0x243f6a88, 0x85ebca6b);
-
-    let start = p - 3;
-    if (p > 3 && buf[p - 4] !== 10) {
-      let j = p - 4;
-      let scanLim = p - 28;
-      if (scanLim < 0) scanLim = 0;
-      let hitNl = false;
-      while (j >= scanLim) {
-        const c = buf[j];
-        if (c === 10) {
-          hitNl = true;
-          break;
-        }
-        h = Math.imul(h ^ c, 0x9e3779b1);
-        j--;
-      }
-      if (hitNl) {
-        start = j + 1;
-      } else if (scanLim === 0) {
-        start = 0;
-      } else {
-        start = buf.lastIndexOf(10, j) + 1;
-        h = hashLongTail(buf, start, scanLim, h);
-      }
-    }
-
-    const len = end - start;
-    h ^= len;
-    h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
-    h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
-    h ^= h >>> 16;
-
-    let slot = h & gMask;
-    let idx2 = slot << 1;
-    let offPlus1 = gTab[idx2];
-    let found = false;
-
-    while (offPlus1 !== 0) {
-      if (gTab[idx2 + 1] === h) {
-        const keptStart = offPlus1 - 1;
-        if (keptStart + len < totalLen && buf[keptStart + len] === 10 && eqBytes(buf, keptStart, start, len)) {
-          found = true;
-          break;
-        }
-      }
-      slot = (slot + 1) & gMask;
-      idx2 = slot << 1;
-      offPlus1 = gTab[idx2];
-    }
-
-    if (!found) {
-      const fullLen = len + 1;
-      writePos -= fullLen;
-      if (writePos !== start) {
-        copyRange(buf, writePos, start, fullLen);
-      }
-      gTab[idx2] = writePos + 1;
-      gTab[idx2 + 1] = h;
-      gCount++;
-      if (gCount > gLimit) {
-        gTab = growGen(gTab);
-        gCap = gTab.length >>> 1;
-        gMask = gCap - 1;
-        gLimit = gCap >>> 1;
-      }
-    }
-
-    end = start - 1;
+    return s | 0;
   }
 
-  return writePos === 0 ? buf : buf.subarray(writePos);
-}
+  // Copies the lines listed from s to last to the output, which starts at w.
+  function copy(s, last, w) {
+    s = s | 0; last = last | 0; w = w | 0;
+    var e = 0, q = 0, n = 0, p = 0, i = 0;
+    for (; (s | 0) < (last | 0); s = (s + 4) | 0) {
+      p = H[s >> 2] | 0;
+      e = H[p >> 2] | 0;
+      q = H[(p + 4) >> 2] | 0;
+      n = (e - q) | 0;
+      // eight bytes whatever the length: the next line overwrites what was too many
+      B[(w - 1) | 0] = 10;
+      B[(w - 2) | 0] = B[(e - 1) | 0] | 0;
+      B[(w - 3) | 0] = B[(e - 2) | 0] | 0;
+      B[(w - 4) | 0] = B[(e - 3) | 0] | 0;
+      B[(w - 5) | 0] = B[(e - 4) | 0] | 0;
+      B[(w - 6) | 0] = B[(e - 5) | 0] | 0;
+      B[(w - 7) | 0] = B[(e - 6) | 0] | 0;
+      B[(w - 8) | 0] = B[(e - 7) | 0] | 0;
+      for (i = 9; (i | 0) <= (n | 0); i = (i + 1) | 0) B[(w - i) | 0] = B[(e - i + 1) | 0] | 0;
+      w = (w - n) | 0;
+    }
+    return w | 0;
+  }
 
-const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-const files = readdirSync(inDir);
-let inName = '';
-for (let i = 0; i < files.length; i++) {
-  if (files[i].endsWith('.in')) {
-    inName = files[i];
-    break;
+  return { scan: scan, look: look, copy: copy };
+})(globalThis, null, heap);
+
+const { scan, look, copy } = loops;
+T[TEXT - 1] = LF; // ends the line before the first; the rest of the margins stays NUL
+const I = new Int32Array(heap);
+let w = OUT_END, p = ENDS, kept = 0;
+let hi = (TEXT + size - 1) & ~3;
+const stop = (TEXT - 1) & ~3;
+while (hi >= stop) {
+  const lo = Math.max(hi - 16380, stop);
+  p = scan(hi, lo, p);
+  hi = lo - 4;
+  if (p > ENDS + 4) {
+    if (kept + (p - ENDS) > 1 << 21) return plain(); // half the slots; both sides count four bytes a line
+    const s = look(ENDS, p - 4, NEWS);
+    w = copy(NEWS, s, w);
+    kept += s - NEWS;
+    I[ENDS >> 2] = I[(p - 4) >> 2]; // the line this batch cut goes on in the next
+    p = ENDS + 4;
   }
 }
-const outName = inName.slice(0, -3) + '.out';
-const inputBuf = readFileSync(`${inDir}/${inName}`);
-const total = inputBuf.length;
-
-if (total > 16384 && inputBuf.lastIndexOf(10, total - 2) !== -1) {
-  // Run enough tiny iterations so V8 allocates feedback vectors and populates every branch before OSR
-  const sampleSrc = Buffer.from(
-    'a\nb\na\nab\ncd\nab\nabc\ndef\nghi\njkl\nabc\nabcd\nefgh\nijkl\nmnop\nabcd\n' +
-    'abcde\nfghij\nklmno\npqrst\nuvwxy\nabcde\n' +
-    '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n' +
-    '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n' +
-    '9876543210zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210\n' +
-    'z\n'
-  );
-  const scratch = Buffer.allocUnsafe(sampleSrc.length);
-  for (let i = 0; i < 12; i++) {
-    sampleSrc.copy(scratch);
-    dedupBuffer(scratch, 4, 4);
-  }
-}
-
-const cap34 = total < 16384 ? 64 : nextPow2(Math.min(1048576, Math.max(65536, total >>> 3)));
-const gCap = total < 16384 ? nextPow2(total >>> 2) : nextPow2(Math.min(1048576, Math.max(65536, total >>> 3)));
-const outputBuf = dedupBuffer(inputBuf, cap34, gCap);
-writeFileSync(`${outDir}/${outName}`, outputBuf);
+fs.writeFileSync(outPath, T.subarray(w, OUT_END));

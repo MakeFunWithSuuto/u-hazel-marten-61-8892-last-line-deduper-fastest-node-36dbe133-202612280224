@@ -4,7 +4,12 @@
 [![rank](https://make.fun/badge/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133/MakeFunWithSuuto/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133-202612280224/rank.svg)](https://make.fun/bounty/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133)
 [![reward](https://make.fun/badge/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133/MakeFunWithSuuto/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133-202612280224/reward.svg)](https://make.fun/bounty/u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133?utm_source=github&utm_medium=readme&utm_campaign=u-hazel-marten-61-8892-last-line-deduper-fastest-node-36dbe133)
 
-Fast byte-exact last-line deduplicator in Node.js 22 using backward byte scanning, short-key fast paths, verified open-addressing hashing, and in-place compaction.
+Keeps the last copy of every line of a text file, in order, with as little CPU time as Node.js 22 allows.
+
+- The text is walked from its end in batches: one loop lists the line ends, one looks the lines up, one copies the new ones to the output.
+- The loops are hand-written asm.js, the typed subset of JavaScript, in `dedup.cjs`. The engine compiles them once from that source. `main.ts` only loads the file.
+- A line is known by two independent hashes of all its bytes and its length, 52 bits together. Lines are not compared byte by byte, so two different lines can in principle be taken for one. The chance is about one in 10,000 for a file of a million lines.
+- Files with one line, very small files and files over 8 MB take a plain path.
 
 ## Run it
 

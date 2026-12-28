@@ -60,7 +60,7 @@ const { scan, look, copy } = (function (stdlib, foreign, heap) {
   }
 
   // Looks up the lines between the ends listed from p to last and lists the new ones from s on.
-  // A line is known by two hashes, h for the slot and g for what stands in it: 51 bits together, or 52.
+  // A line is known by two hashes, h for the pair of slots and g for what stands in one: 50 bits together, or 51.
   function look(p, last, s, shift, mask) {
     p = p | 0; last = last | 0; s = s | 0; shift = shift | 0; mask = mask | 0;
     var e = 0, q = 0, n = 0, r = 0, a = 0, b = 0, c = 0, d = 0, z = 0, h = 0, g = 0, k = 0, i = 0;
@@ -96,20 +96,37 @@ const { scan, look, copy } = (function (stdlib, foreign, heap) {
         g = imul(g ^ (g >>> 13) ^ a, 0x85ebca6b);
       }
       g = g | ((g | 0) == 0); // 0 is an empty slot
-      h = (h >>> shift) << 2;
+      // A pair of slots, the line met last in the first. Both are written at places known before the
+      // slots are read, so the look-ups of the next lines need not wait for this one.
+      h = (h >>> shift) << 3;
       k = H[h >> 2] | 0;
-      // the neighbour, when another line holds the first slot; chosen without a branch
-      z = ((k | 0) != (g | 0)) & ((k | 0) != 0);
-      c = H[(h ^ 4) >> 2] | 0;
-      k = k ^ ((k ^ c) & (0 - z));
-      h = h ^ (z << 2);
-      while (((k | 0) != (g | 0)) & ((k | 0) != 0)) {
-        h = ((h | 4) + 4) & mask;
-        k = H[h >> 2] | 0;
+      c = H[(h + 4) >> 2] | 0;
+      d = (k | 0) != (g | 0);
+      z = d & ((c | 0) != (g | 0)); // 1 when the line is new
+      if (z & ((c | 0) != 0)) { // two other lines: on to the pairs that follow
+        while (1) {
+          h = (h + 8) & mask;
+          k = H[h >> 2] | 0;
+          c = H[(h + 4) >> 2] | 0;
+          if (((k | 0) == (g | 0)) | ((c | 0) == (g | 0))) {
+            z = 0;
+            break;
+          }
+          if ((k | 0) == 0) {
+            H[h >> 2] = g;
+            break;
+          }
+          if ((c | 0) == 0) {
+            H[(h + 4) >> 2] = g;
+            break;
+          }
+        }
+      } else {
+        H[h >> 2] = g;
+        H[(h + 4) >> 2] = c ^ ((k ^ c) & (0 - d)); // the old first moves over, unless it is this line
       }
-      H[h >> 2] = g;
       H[s >> 2] = p;
-      s = (s + (((k | 0) == 0) << 2)) | 0;
+      s = (s + (z << 2)) | 0;
       e = q;
     }
     return s | 0;
@@ -171,7 +188,7 @@ function run(bits) {
           if (bits === 0) bits = size / BATCH * (p - ENDS) / 4 < 540000 ? 19 : 20;
           room = 3 << bits; // three quarters of the slots, at four bytes a line
         }
-        const s = look(ENDS, p - 4, NEWS, 32 - bits, (4 << bits) - 1);
+        const s = look(ENDS, p - 4, NEWS, 33 - bits, (4 << bits) - 1);
         w = copy(NEWS, s, w);
         room -= s - NEWS;
         if (room < 4 * BATCH) return 0;

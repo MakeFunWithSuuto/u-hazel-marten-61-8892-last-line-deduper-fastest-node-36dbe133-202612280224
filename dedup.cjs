@@ -7,41 +7,40 @@ const fs = require('node:fs');
 const LF = 10;
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input', outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 const name = fs.readdirSync(inDir).find((x) => x.endsWith('.in'));
-const outPath = outDir + '/' + name.slice(0, -3) + '.out';
-const fd = fs.openSync(inDir + '/' + name, 'r');
+const inPath = inDir + '/' + name, outPath = outDir + '/' + name.slice(0, -3) + '.out';
+const fd = fs.openSync(inPath, 'r');
 const size = fs.fstatSync(fd).size;
 
-// One heap holds everything: 2 ** 20 slots from 0 on, a batch of line ends, the new lines of the
-// batch, the text, the output. Pages nothing writes to cost nothing.
-const ENDS = 1 << 22, NEWS = ENDS + (1 << 16), TEXT = NEWS + (1 << 16) + 64;
-const OUT = (TEXT + size + 64 + 7) & ~7, OUT_END = OUT + size + 64;
-let heapSize = 1 << 24;
-while (heapSize < OUT_END + 64) heapSize += 1 << 24;
-const heap = new ArrayBuffer(heapSize);
-const T = Buffer.from(heap);
-for (let at = 0; at < size;) at += fs.readSync(fd, T, TEXT + at, size - at, null);
-
-if (T.indexOf(LF, TEXT) === TEXT + size - 1) { // one line is its own answer
-  fs.writeFileSync(outPath, T.subarray(TEXT, TEXT + size));
-  return;
-}
-
-// Any input, slowly: for files too small to pay for a compile, or with more lines than the slots take.
+// Any input, slowly: for one line, for files too small to pay for a compile, for more lines than the slots take.
 function plain() {
-  const lines = T.latin1Slice(TEXT, TEXT + size - 1).split('\n');
+  const text = fs.readFileSync(inPath);
+  if (text.indexOf(LF) === size - 1) return fs.writeFileSync(outPath, text); // one line is its own answer
+  const lines = text.latin1Slice(0, size - 1).split('\n');
   const seen = new Set();
   const out = [];
   for (let i = lines.length - 1; i >= 0; i--) if (!seen.has(lines[i])) { seen.add(lines[i]); out.push(lines[i]); }
   fs.writeFileSync(outPath, out.reverse().join('\n') + '\n', 'latin1');
 }
-if (size < 20000 || size > 8380000) return plain();
+if (size < 262144 || size > 8380000) return plain();
+
+// One heap holds everything: up to 2 ** 20 slots from 0 on, a batch of line ends, the new lines of
+// the batch, a window on the text, the output. Pages nothing writes to cost nothing, so the window
+// is used again for every chunk, and only a line longer than a chunk makes it grow.
+const CHUNK = 1 << 16; // bytes read at a time
+const BATCH = 1 << 14; // bytes gone through at a time
+const ENDS = 1 << 22, NEWS = ENDS + (1 << 16), WINDOW = NEWS + (1 << 16) + 64;
+const WINDOW_END = (WINDOW + size + CHUNK) & ~3;
+const OUT_END = WINDOW_END + size + 128;
+let heapSize = 1 << 24;
+while (heapSize < OUT_END + 64) heapSize += 1 << 24;
+const heap = new ArrayBuffer(heapSize);
+const T = Buffer.from(heap), I = new Int32Array(heap);
 
 // The loops are asm.js, the typed subset of JavaScript: the engine compiles it once, from the
 // source below, to integer code, with no warm-up runs and nothing to deoptimize.
-const loops = (function (stdlib, foreign, heap) {
+const { scan, look, copy } = (function (stdlib, foreign, heap) {
   'use asm';
   var H = new stdlib.Int32Array(heap);
-  var B = new stdlib.Uint8Array(heap);
   var imul = stdlib.Math.imul;
   var clz32 = stdlib.Math.clz32;
 
@@ -54,16 +53,16 @@ const loops = (function (stdlib, foreign, heap) {
       x = H[hi >> 2] ^ 0x0a0a0a0a;
       t = ~(((x & 0x7f7f7f7f) + 0x7f7f7f7f) | x | 0x7f7f7f7f); // the top bit of every byte that is an LF
       H[p >> 2] = hi + 3 - (clz32(t) >>> 3);
-      H[(p + 4) >> 2] = hi + 3 - (clz32(t & (0 - t)) >>> 3);
+      H[(p + 4) >> 2] = hi + 1 - ((t >>> 7) & 1); // of two, the lower is in byte 0 or 1
       p = (p + ((imul(t >>> 7, 0x01010101) >>> 24) << 2)) | 0;
     }
     return p | 0;
   }
 
   // Looks up the lines between the ends listed from p to last and lists the new ones from s on.
-  // A line is known by two hashes, h for the slot and g for what stands in it: 52 bits together.
-  function look(p, last, s) {
-    p = p | 0; last = last | 0; s = s | 0;
+  // A line is known by two hashes, h for the slot and g for what stands in it: 51 bits together, or 52.
+  function look(p, last, s, shift, mask) {
+    p = p | 0; last = last | 0; s = s | 0; shift = shift | 0; mask = mask | 0;
     var e = 0, q = 0, n = 0, r = 0, a = 0, b = 0, c = 0, d = 0, z = 0, h = 0, g = 0, k = 0, i = 0;
     e = H[p >> 2] | 0;
     for (; (p | 0) < (last | 0); p = (p + 4) | 0) {
@@ -97,7 +96,7 @@ const loops = (function (stdlib, foreign, heap) {
         g = imul(g ^ (g >>> 13) ^ a, 0x85ebca6b);
       }
       g = g | ((g | 0) == 0); // 0 is an empty slot
-      h = (h >>> 12) << 2;
+      h = (h >>> shift) << 2;
       k = H[h >> 2] | 0;
       // the neighbour, when another line holds the first slot; chosen without a branch
       z = ((k | 0) != (g | 0)) & ((k | 0) != 0);
@@ -105,7 +104,7 @@ const loops = (function (stdlib, foreign, heap) {
       k = k ^ ((k ^ c) & (0 - z));
       h = h ^ (z << 2);
       while (((k | 0) != (g | 0)) & ((k | 0) != 0)) {
-        h = ((h | 4) + 4) & 0x3fffff;
+        h = ((h | 4) + 4) & mask;
         k = H[h >> 2] | 0;
       }
       H[h >> 2] = g;
@@ -116,26 +115,34 @@ const loops = (function (stdlib, foreign, heap) {
     return s | 0;
   }
 
-  // Copies the lines listed from s to last to the output, which starts at w.
+  // Copies the lines listed from s to last to the output, which starts at w. It goes by whole words of
+  // the output; the word that holds w keeps the bytes from w on, and what lands before a line is
+  // overwritten by the next one.
   function copy(s, last, w) {
     s = s | 0; last = last | 0; w = w | 0;
-    var e = 0, q = 0, n = 0, p = 0, i = 0;
+    var e = 0, q = 0, p = 0, i = 0, r = 0, a = 0, b = 0, o = 0, m = 0;
     for (; (s | 0) < (last | 0); s = (s + 4) | 0) {
       p = H[s >> 2] | 0;
       e = H[p >> 2] | 0;
       q = H[(p + 4) >> 2] | 0;
-      n = (e - q) | 0;
-      // eight bytes whatever the length: the next line overwrites what was too many
-      B[(w - 1) | 0] = 10;
-      B[(w - 2) | 0] = B[(e - 1) | 0] | 0;
-      B[(w - 3) | 0] = B[(e - 2) | 0] | 0;
-      B[(w - 4) | 0] = B[(e - 3) | 0] | 0;
-      B[(w - 5) | 0] = B[(e - 4) | 0] | 0;
-      B[(w - 6) | 0] = B[(e - 5) | 0] | 0;
-      B[(w - 7) | 0] = B[(e - 6) | 0] | 0;
-      B[(w - 8) | 0] = B[(e - 7) | 0] | 0;
-      for (i = 9; (i | 0) <= (n | 0); i = (i + 1) | 0) B[(w - i) | 0] = B[(e - i + 1) | 0] | 0;
-      w = (w - n) | 0;
+      o = w & ~3; // the word that holds w
+      i = (e + 1 - (w & 3)) | 0; // what belongs at o
+      m = -1 << ((w & 3) << 3); // its bytes from w on
+      r = (i & 3) << 3;
+      a = H[i >> 2] | 0;
+      b = H[(i + 4) >> 2] | 0;
+      H[o >> 2] = (H[o >> 2] & m) | (((a >>> r) | ((b << 1) << (31 - r))) & ~m);
+      b = H[(i - 4) >> 2] | 0;
+      H[(o - 4) >> 2] = (b >>> r) | ((a << 1) << (31 - r));
+      a = H[(i - 8) >> 2] | 0;
+      H[(o - 8) >> 2] = (a >>> r) | ((b << 1) << (31 - r));
+      w = (w - e + q) | 0;
+      for (o = (o - 12) | 0; (o + 3 | 0) >= (w | 0); o = (o - 4) | 0) {
+        i = (i - 4) | 0;
+        b = H[(i - 8) >> 2] | 0;
+        H[o >> 2] = (b >>> r) | ((a << 1) << (31 - r));
+        a = b;
+      }
     }
     return w | 0;
   }
@@ -143,23 +150,51 @@ const loops = (function (stdlib, foreign, heap) {
   return { scan: scan, look: look, copy: copy };
 })(globalThis, null, heap);
 
-const { scan, look, copy } = loops;
-T[TEXT - 1] = LF; // ends the line before the first; the rest of the margins stays NUL
-const I = new Int32Array(heap);
-let w = OUT_END, p = ENDS, kept = 0;
-let hi = (TEXT + size - 1) & ~3;
-const stop = (TEXT - 1) & ~3;
-while (hi >= stop) {
-  const lo = Math.max(hi - 16380, stop);
-  p = scan(hi, lo, p);
-  hi = lo - 4;
-  if (p > ENDS + 4) {
-    if (kept + (p - ENDS) > 1 << 21) return plain(); // half the slots; both sides count four bytes a line
-    const s = look(ENDS, p - 4, NEWS);
-    w = copy(NEWS, s, w);
-    kept += s - NEWS;
-    I[ENDS >> 2] = I[(p - 4) >> 2]; // the line this batch cut goes on in the next
-    p = ENDS + 4;
+// Goes through the whole file with 2 ** bits slots; bits is 0 for a guess from the first batch.
+// Returns where the output starts, or 0 when the slots are too few.
+function run(bits) {
+  let w = OUT_END, p = ENDS, room = 0;
+  let left = WINDOW_END; // where the text in the window starts, always at a word
+  for (let pos = size; pos > 0;) {
+    const len = Math.min(CHUNK, pos);
+    pos -= len;
+    const from = left - len;
+    for (let got = 0; got < len;) got += fs.readSync(fd, T, from + got, len - got, pos + got);
+    if (pos === 0) { T.fill(0, from - 4, from); T[from - 1] = LF; } // ends the line before the first
+    const stop = (pos === 0 ? from - 1 : from) & ~3;
+    for (let hi = left - 4; hi >= stop;) {
+      const lo = Math.max(hi - BATCH + 4, stop);
+      p = scan(hi, lo, p);
+      hi = lo - 4;
+      if (p > ENDS + 4) {
+        if (room === 0) {
+          if (bits === 0) bits = size / BATCH * (p - ENDS) / 4 < 540000 ? 19 : 20;
+          room = 3 << bits; // three quarters of the slots, at four bytes a line
+        }
+        const s = look(ENDS, p - 4, NEWS, 32 - bits, (4 << bits) - 1);
+        w = copy(NEWS, s, w);
+        room -= s - NEWS;
+        if (room < 4 * BATCH) return 0;
+        I[ENDS >> 2] = I[(p - 4) >> 2]; // the line this batch cut goes on in the next
+        p = ENDS + 4;
+      }
+    }
+    left = from;
+    const last = I[ENDS >> 2];
+    if (pos > 0 && last < WINDOW_END - CHUNK / 2) { // the cut line goes to the end of the window
+      left = (WINDOW_END - (last + 1 - from)) & ~3;
+      T.copyWithin(left, from, last + 1);
+      I[ENDS >> 2] = left + last - from;
+    }
   }
+  return w;
 }
-fs.writeFileSync(outPath, T.subarray(w, OUT_END));
+
+let w = run(0);
+if (w === 0) {
+  T.fill(0, 0, ENDS);
+  w = run(20);
+}
+if (w === 0) plain();
+else fs.writeFileSync(outPath, T.subarray(w, OUT_END));
+process.exit(0); // spares the event loop's farewell

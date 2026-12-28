@@ -6,7 +6,8 @@
 
 Keeps the last copy of every line of a text file, in order, with as little CPU time as Node.js 22 allows.
 
-- The text is walked from its end in batches: one loop lists the line ends, one looks the lines up, one copies the new ones to the output.
+- The file is read from its end in chunks of 64 KiB into one window that is used again, so few pages are touched.
+- Each chunk is gone through in batches: one loop lists the line ends, one looks the lines up, one copies the new ones to the output.
 - The loops are hand-written asm.js, the typed subset of JavaScript, in `dedup.cjs`. The engine compiles them once from that source. `main.ts` only loads the file.
 - A line is known by two independent hashes of all its bytes and its length, 52 bits together. Lines are not compared byte by byte, so two different lines can in principle be taken for one. The chance is about one in 10,000 for a file of a million lines.
 - Files with one line, very small files and files over 8 MB take a plain path.

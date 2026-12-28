@@ -21,14 +21,15 @@ function plain() {
   for (let i = lines.length - 1; i >= 0; i--) if (!seen.has(lines[i])) { seen.add(lines[i]); out.push(lines[i]); }
   fs.writeFileSync(outPath, out.reverse().join('\n') + '\n', 'latin1');
 }
-if (size < 262144 || size > 8380000) return plain();
+// process.exit, here and at the end, spares the event loop's farewell
+if (size < 262144 || size > 8380000) { plain(); process.exit(0); }
 
 // One heap holds everything: up to 2 ** 20 slots from 0 on, a batch of line ends, the new lines of
-// the batch, a window on the text, the output. Pages nothing writes to cost nothing, so the window
-// is used again for every chunk, and only a line longer than a chunk makes it grow.
+// the batch, the number of slots, a window on the text, the output. Pages nothing writes to cost
+// nothing, so the window is used again for every chunk, and only a line longer than a chunk makes it grow.
 const CHUNK = 1 << 16; // bytes read at a time
 const BATCH = 1 << 14; // bytes gone through at a time
-const ENDS = 1 << 22, NEWS = ENDS + (1 << 16), WINDOW = NEWS + (1 << 16) + 64;
+const ENDS = 1 << 22, NEWS = ENDS + (1 << 16), BITS = NEWS + (1 << 16) + 32, WINDOW = BITS + 32;
 const WINDOW_END = (WINDOW + size + CHUNK) & ~3;
 const OUT_END = WINDOW_END + size + 128;
 let heapSize = 1 << 24;
@@ -37,45 +38,64 @@ const heap = new ArrayBuffer(heapSize);
 const T = Buffer.from(heap), I = new Int32Array(heap);
 
 // The loops are asm.js, the typed subset of JavaScript: the engine compiles it once, from the
-// source below, to integer code, with no warm-up runs and nothing to deoptimize.
+// source below, to integer code, with no warm-up runs and nothing to deoptimize. Two things here are
+// for the start, which every run pays for: the engine reads the block several times, so the notes on
+// it stand before it, and it builds a way in for every list of argument types, so all take three.
+//
+// scan appends the places of the LFs in the words from hi down to lo to the list at p, last first.
+//   t has the top bit of every byte that is an LF. No line is empty, so a word holds two at most, and
+//   of two the lower is in byte 0 or 1. Both places are written, and p moves on by as many as count.
+//
+// look looks up the lines between the ends listed from p to last and lists the new ones from s on.
+//   A line is known by two hashes, h for the pair of slots and g for what stands in one: 50 bits
+//   together, or 51. a is the four bytes before the LF at e, b the four before those. In a line of
+//   under eight bytes what stands before it is shifted out, but for the LF, which marks the length.
+//   In a longer one the loop takes in the rest by fours, and then come the LF before the line and its
+//   first three bytes; some of them were met already, so the length is mixed in too.
+//   0 is an empty slot, so no g is 0. The line met last stands first in its pair, and the old first
+//   moves over unless it is this line. Both slots are written at places known before they are read, so
+//   the look-ups of the next lines need not wait for this one. Two other lines in the pair send the
+//   line on to the pairs that follow. z is 1 when the line is new.
+//
+// copy copies the lines listed from s to last to the output, which starts at w, by whole words of the
+//   output. m keeps the bytes from w on in the word that holds w. What lands before a line is
+//   overwritten by the next one.
 const { scan, look, copy } = (function (stdlib, foreign, heap) {
   'use asm';
   var H = new stdlib.Int32Array(heap);
   var imul = stdlib.Math.imul;
   var clz32 = stdlib.Math.clz32;
 
-  // Appends the places of the LFs in the words from hi down to lo to the list at p, last first.
-  // No line is empty, so a word holds two at most.
   function scan(hi, lo, p) {
     hi = hi | 0; lo = lo | 0; p = p | 0;
     var x = 0, t = 0;
     for (; (hi | 0) >= (lo | 0); hi = (hi - 4) | 0) {
       x = H[hi >> 2] ^ 0x0a0a0a0a;
-      t = ~(((x & 0x7f7f7f7f) + 0x7f7f7f7f) | x | 0x7f7f7f7f); // the top bit of every byte that is an LF
+      t = ~(((x & 0x7f7f7f7f) + 0x7f7f7f7f) | x | 0x7f7f7f7f);
       H[p >> 2] = hi + 3 - (clz32(t) >>> 3);
-      H[(p + 4) >> 2] = hi + 1 - ((t >>> 7) & 1); // of two, the lower is in byte 0 or 1
+      H[(p + 4) >> 2] = hi + 1 - ((t >>> 7) & 1);
       p = (p + ((imul(t >>> 7, 0x01010101) >>> 24) << 2)) | 0;
     }
     return p | 0;
   }
 
-  // Looks up the lines between the ends listed from p to last and lists the new ones from s on.
-  // A line is known by two hashes, h for the pair of slots and g for what stands in one: 50 bits together, or 51.
-  function look(p, last, s, shift, mask) {
-    p = p | 0; last = last | 0; s = s | 0; shift = shift | 0; mask = mask | 0;
-    var e = 0, q = 0, n = 0, r = 0, a = 0, b = 0, c = 0, d = 0, z = 0, h = 0, g = 0, k = 0, i = 0;
+  function look(p, last, s) {
+    p = p | 0; last = last | 0; s = s | 0;
+    var e = 0, q = 0, n = 0, r = 0, a = 0, b = 0, c = 0, d = 0, z = 0, h = 0, g = 0, k = 0, i = 0, shift = 0, mask = 0;
+    i = H[4325408 >> 2] | 0; // at BITS
+    shift = (33 - i) | 0;
+    mask = ((4 << i) - 1) | 0;
     e = H[p >> 2] | 0;
     for (; (p | 0) < (last | 0); p = (p + 4) | 0) {
       q = H[(p + 4) >> 2] | 0;
       n = (e - q - 1) | 0;
-      // a: the four bytes before the LF, b: the four before those
       r = (e & 3) << 3;
       c = H[(e - 4) >> 2] | 0;
       a = (c >>> r) | ((H[e >> 2] << 1) << (31 - r));
       d = H[(e - 8) >> 2] | 0;
       b = (d >>> r) | ((c << 1) << (31 - r));
-      if ((n | 0) < 8) { // what stands before the line goes, the LF there stays and marks the length
-        z = (3 - n) >> 31; // -1 from four bytes on
+      if ((n | 0) < 8) {
+        z = (3 - n) >> 31;
         a = a >>> ((24 - (n << 3)) & ~z);
         b = (b >>> (56 - (n << 3))) & z;
       }
@@ -89,21 +109,18 @@ const { scan, look, copy } = (function (stdlib, foreign, heap) {
           h = imul(h ^ (h >>> 15) ^ a, 0x9e3779b1);
           g = imul(g ^ (g >>> 13) ^ a, 0x85ebca6b);
         }
-        // the LF before the line and its first three bytes, some of them met already, so the length counts too
         r = (q & 3) << 3;
         a = (H[q >> 2] >>> r) ^ ((H[(q + 4) >> 2] << 1) << (31 - r)) ^ n;
         h = imul(h ^ (h >>> 15) ^ a, 0x9e3779b1);
         g = imul(g ^ (g >>> 13) ^ a, 0x85ebca6b);
       }
-      g = g | ((g | 0) == 0); // 0 is an empty slot
-      // A pair of slots, the line met last in the first. Both are written at places known before the
-      // slots are read, so the look-ups of the next lines need not wait for this one.
+      g = g | ((g | 0) == 0);
       h = (h >>> shift) << 3;
       k = H[h >> 2] | 0;
       c = H[(h + 4) >> 2] | 0;
       d = (k | 0) != (g | 0);
-      z = d & ((c | 0) != (g | 0)); // 1 when the line is new
-      if (z & ((c | 0) != 0)) { // two other lines: on to the pairs that follow
+      z = d & ((c | 0) != (g | 0));
+      if (z & ((c | 0) != 0)) {
         while (1) {
           h = (h + 8) & mask;
           k = H[h >> 2] | 0;
@@ -123,7 +140,7 @@ const { scan, look, copy } = (function (stdlib, foreign, heap) {
         }
       } else {
         H[h >> 2] = g;
-        H[(h + 4) >> 2] = c ^ ((k ^ c) & (0 - d)); // the old first moves over, unless it is this line
+        H[(h + 4) >> 2] = c ^ ((k ^ c) & (0 - d));
       }
       H[s >> 2] = p;
       s = (s + (z << 2)) | 0;
@@ -132,9 +149,6 @@ const { scan, look, copy } = (function (stdlib, foreign, heap) {
     return s | 0;
   }
 
-  // Copies the lines listed from s to last to the output, which starts at w. It goes by whole words of
-  // the output; the word that holds w keeps the bytes from w on, and what lands before a line is
-  // overwritten by the next one.
   function copy(s, last, w) {
     s = s | 0; last = last | 0; w = w | 0;
     var e = 0, q = 0, p = 0, i = 0, r = 0, a = 0, b = 0, o = 0, m = 0;
@@ -142,9 +156,9 @@ const { scan, look, copy } = (function (stdlib, foreign, heap) {
       p = H[s >> 2] | 0;
       e = H[p >> 2] | 0;
       q = H[(p + 4) >> 2] | 0;
-      o = w & ~3; // the word that holds w
-      i = (e + 1 - (w & 3)) | 0; // what belongs at o
-      m = -1 << ((w & 3) << 3); // its bytes from w on
+      o = w & ~3;
+      i = (e + 1 - (w & 3)) | 0;
+      m = -1 << ((w & 3) << 3);
       r = (i & 3) << 3;
       a = H[i >> 2] | 0;
       b = H[(i + 4) >> 2] | 0;
@@ -185,10 +199,13 @@ function run(bits) {
       hi = lo - 4;
       if (p > ENDS + 4) {
         if (room === 0) {
-          if (bits === 0) bits = size / BATCH * (p - ENDS) / 4 < 540000 ? 19 : 20;
-          room = 3 << bits; // three quarters of the slots, at four bytes a line
+          if (bits === 0) bits = size / BATCH * (p - ENDS) / 4 < 640000 ? 19 : 20;
+          I[BITS >> 2] = bits;
+          room = 7 << (bits - 1); // seven eighths of the slots, at four bytes a line
+          // Writes to every page of the slots: a page that is read first and written later faults twice.
+          for (let i = 0; i < 1 << bits; i += 1024) I[i] = 0;
         }
-        const s = look(ENDS, p - 4, NEWS, 33 - bits, (4 << bits) - 1);
+        const s = look(ENDS, p - 4, NEWS);
         w = copy(NEWS, s, w);
         room -= s - NEWS;
         if (room < 4 * BATCH) return 0;
@@ -214,4 +231,4 @@ if (w === 0) {
 }
 if (w === 0) plain();
 else fs.writeFileSync(outPath, T.subarray(w, OUT_END));
-process.exit(0); // spares the event loop's farewell
+process.exit(0);
